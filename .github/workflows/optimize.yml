@@ -1,0 +1,19 @@
+name: Preferred IP
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+jobs:
+  optimize:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python optimize.py
+        env:
+          DOMAIN: springice.cc
+          SUB_DOMAIN: "@"
+          DNSPOD_SECRET_ID: ${{ secrets.DNSPOD_SECRET_ID }}
+          DNSPOD_SECRET_KEY: ${{ secrets.DNSPOD_SECRET_KEY }}
