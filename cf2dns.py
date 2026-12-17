@@ -7,6 +7,8 @@
 #
 #        CF2DNS_CONFIG   解析配置，字段见下
 #        CF2DNS_DOMAINS  域名清单 {"example.com": {"@": ["CM", "CU", "CT"]}}
+#                        子域也可写 {"lines": [...], "origin_cname": "auth-origin.example.net"}
+#                        单独覆盖回源（auth 等源站不同的子域）；清单非密钥，可放 Variables
 #        CF2DNS_PROVIDER 选填，自定义优选接口清单
 #   2. GitHub Actions 每 15 分钟自动运行（.github/workflows/optimize.yml），也可在 Actions 页面手动 Run workflow。
 #
@@ -1229,9 +1231,10 @@ class Cf2Dns:
                     cf_cnips.append(item)
 
             for domain, sub_domains in self.domains.items():
-                for sub_domain, lines in sub_domains.items():
+                for sub_domain, entry in sub_domains.items():
+                    lines, overrides = self._entry(entry)
                     if dns_server in (1, 2):
-                        self._clean_cname(cloud, domain, sub_domain, lines)
+                        self._clean_cname(cloud, domain, sub_domain, lines, overrides)
                     ret = cloud.get_record(domain, 20, sub_domain, record_type)
                     if ret["code"] != 0:
                         self.logger.error("GET DNS RECORD ERROR: ----Time: " + _now()
@@ -1281,7 +1284,7 @@ class Cf2Dns:
                         "AB": (ab_info, temp_cf_abips),
                         "DEF": (def_info, temp_cf_defips),
                     }
-                    cname_lines = self._cname_desired(lines)
+                    cname_lines = self._cname_desired(lines, overrides)
                     for line in lines:
                         # CNAME 模式的线路（境内/搜索引擎/境外/默认回源）不写 A/AAAA
                         if line in cname_lines or line == "SE":
@@ -1295,7 +1298,16 @@ class Cf2Dns:
             self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----MESSAGE: " + str(e)
                               + "\n" + traceback.format_exc())
 
-    def _cname_desired(self, lines):
+    @staticmethod
+    def _entry(entry):
+        """子域配置归一化：list = 线路清单；dict = {"lines": [...],
+        "origin_cname": "...", "cn_cname": "..."}，后两项覆盖全局值
+        （如 auth 子域回源与主站不同时）。"""
+        if isinstance(entry, dict):
+            return list(entry.get("lines") or []), entry
+        return list(entry or []), {}
+
+    def _cname_desired(self, lines, overrides=None):
         """该子域应确保的 CNAME 线路：{线路码: 目标}。
 
         cn_cname 设了 → 境内 CNAME 兜底（每个子域自动，不必写进线路清单）；
@@ -1303,8 +1315,9 @@ class Cf2Dns:
         AB/DEF 时境外/默认也 CNAME 回源。
         """
         desired = {}
-        cn_cname = (self.config.get("cn_cname") or "").strip().rstrip(".")
-        origin_cname = (self.config.get("origin_cname") or "").strip().rstrip(".")
+        overrides = overrides or {}
+        cn_cname = (overrides.get("cn_cname") or self.config.get("cn_cname") or "").strip().rstrip(".")
+        origin_cname = (overrides.get("origin_cname") or self.config.get("origin_cname") or "").strip().rstrip(".")
         if cn_cname:
             desired["CN"] = cn_cname
         if origin_cname:
@@ -1325,8 +1338,9 @@ class Cf2Dns:
         dns_server = self.config.get("dns_server")
         ttl = self.config.get("ttl", 600)
         for domain, sub_domains in (self.domains or {}).items():
-            for sub_domain, lines in sub_domains.items():
-                desired = self._cname_desired(lines)
+            for sub_domain, entry in sub_domains.items():
+                lines, overrides = self._entry(entry)
+                desired = self._cname_desired(lines, overrides)
                 if "SE" in lines and "SE" not in desired:
                     self.logger.error("CNAME SKIP: ----Time: " + _now() + "----DOMAIN: " + domain
                                       + "----SUBDOMAIN: " + sub_domain
@@ -1400,13 +1414,13 @@ class Cf2Dns:
                               + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
                               + "----MESSAGE: " + str(e))
 
-    def _clean_cname(self, cloud, domain, sub_domain, lines=()):
+    def _clean_cname(self, cloud, domain, sub_domain, lines=(), overrides=None):
         """同名 CNAME 会与 A/AAAA 冲突：清掉 A 模式线路上的 CNAME。
 
         三网恒为 A 模式；CN/AB/DEF 仅在未走 CNAME 模式时清。
         境内兜底/搜索引擎的 CNAME 不在此列，绝不误删。
         """
-        cname_lines = self._cname_desired(lines)
+        cname_lines = self._cname_desired(lines, overrides)
         clean = {"移动", "联通", "电信"}
         for code in ("CN", "AB", "DEF"):
             if code in lines and code not in cname_lines:
