@@ -1355,3 +1355,216 @@ class Store:
     def __init__(self, base_dir):
         self.base_dir = base_dir
         self.config_dir = os.path.join(base_dir, 'config')
+
+    def _candidates(self, name):
+        """脚本目录与 config/ 子目录各一份候选路径。"""
+        return [os.path.join(self.base_dir, name),
+                os.path.join(self.config_dir, name)]
+
+    def read_text(self, name):
+        """读第一个存在的候选；都不存在返回 None。"""
+        for path in self._candidates(name):
+            try:
+                with open(path, encoding='utf-8') as fh:
+                    return fh.read()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+        return None
+
+    def read_json(self, name, default=None):
+        """读 JSON，文件缺失或损坏时返回 default。"""
+        try:
+            content = self.read_text(name)
+            if not content or not content.strip():
+                return default
+            return json.loads(content)
+        except Exception:
+            return default
+
+
+# ===========================================================================
+# 内置优选接口清单
+# ===========================================================================
+
+DEFAULT_PROVIDER = [
+    {
+        "id": 1,
+        "name": "CloudFlare官方优选(WeTest.vip)",
+        "get_ip_url": "https://www.wetest.vip/api/cf2dns/get_cloudflare_ip",
+        "get_license_url": "https://www.wetest.vip/api/cf2dns/get_cloudflare_license?license="
+    },
+    {
+        "id": 2,
+        "name": "CloudFlare官方优选(HostMonit.com)",
+        "get_ip_url": "https://api.hostmonit.com/get_optimization_ip",
+        "get_license_url": "https://api.hostmonit.com/get_license?license="
+    },
+    {
+        "id": 3,
+        "name": "CloudFlare官方优选(345673.xyz)",
+        "get_ip_url": "https://api.345673.xyz/get_data",
+        "get_license_url": "https://api.345673.xyz/get_license?license=",
+        "disabled": True
+    },
+    {
+        "id": 4,
+        "name": "CloudFlare官方优选(115155.xyz)",
+        "get_ip_url": "https://monitor.115155.xyz",
+        "get_license_url": "https://monitor.115155.xyz",
+        "disabled": True
+    },
+    {
+        "id": 5,
+        "name": "CloudFront官方优选(WeTest.vip)",
+        "get_ip_url": "https://www.wetest.vip/api/cf2dns/get_cloudfront_ip",
+        "get_license_url": "https://www.wetest.vip/api/cf2dns/get_cloudfront_license?license="
+    },
+    {
+        "id": 6,
+        "name": "Gcore官方优选(WeTest.vip)",
+        "get_ip_url": "https://www.wetest.vip/api/cf2dns/get_gcore_ip",
+        "get_license_url": "https://www.wetest.vip/api/cf2dns/get_gcore_license?license="
+    }
+]
+
+# ===========================================================================
+# 入口：优先读 CF2DNS_* 环境变量，没有则回退同目录 config 文件
+# ===========================================================================
+
+DNS_SERVERS = {
+    1: 'DNSPod（腾讯云）',
+    2: '阿里云解析',
+    3: '华为云解析',
+    4: '青云解析',
+}
+DATA_SERVERS = {
+    1: 'CloudFlare 优选（WeTest.vip）',
+    2: 'CloudFlare 优选（HostMonit.com）',
+    5: 'CloudFront 优选（WeTest.vip）',
+}
+
+# 需要脱敏的字段：优选授权码与云厂商密钥
+SECRET_FIELDS = ('key', 'secretid', 'secretkey')
+
+# 短于该长度的串不脱敏（'@'、CM 这类短码，避免误伤日志）
+MIN_REDACT_LEN = 4
+
+
+def _banner(mode, config, domains):
+    print('=' * 46)
+    print(' cf2dns v1.15 青龙面板单文件版')
+    print(' 运行形态：' + ('环境变量（日志已脱敏）' if mode == 'env' else '同目录 config 文件'))
+    if isinstance(config, dict):
+        print(' 解析商：{}（dns_server={}）'.format(
+            DNS_SERVERS.get(config.get('dns_server'), '未知'),
+            config.get('dns_server')))
+        print(' 优选源：{}（data_server={}）'.format(
+            DATA_SERVERS.get(config.get('data_server'), '自定义/未知'),
+            config.get('data_server')))
+        print(' 解析栈：ipv4={} ipv6={} 每线路记录数={} TTL={}'.format(
+            config.get('ipv4', 'off'), config.get('ipv6', 'off'),
+            config.get('affect_num', 2), config.get('ttl', 600)))
+    if isinstance(domains, dict) and domains:
+        total = sum(len(v) for v in domains.values())
+        print(' 域名：{} 个主域 / {} 条子域'.format(len(domains), total))
+    print('=' * 46)
+
+
+def _fail(message):
+    print(message)
+    sys.exit(1)
+
+
+def env_json(name, logger):
+    """读 JSON 环境变量：没设返回 None；设了但非法 JSON 直接退非 0。"""
+    raw = os.environ.get(name)
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError as e:
+        logger.error('环境变量 ' + name + ' 不是合法 JSON：' + str(e))
+        sys.exit(1)
+
+
+def redactions(config, domains):
+    """收集要脱敏的串：config 里的密钥字段 + domains 里的域名。"""
+    values = []
+    if isinstance(config, dict):
+        for field in SECRET_FIELDS:
+            value = config.get(field)
+            if value and len(str(value)) >= MIN_REDACT_LEN:
+                values.append(str(value))
+    if isinstance(domains, dict):
+        for domain in domains:
+            if len(str(domain)) >= MIN_REDACT_LEN:
+                values.append(str(domain))
+    return values
+
+
+class Engine(Cf2Dns):
+    def run(self, startup_delay=False):
+        if startup_delay:
+            time.sleep(random.randint(10, 100))
+        super().run()
+
+
+def _store_path(self, name):
+    for path in self._candidates(name):
+        if os.path.exists(path):
+            return path
+    return os.path.join(self.base_dir, name)
+
+
+Store.path = _store_path
+
+
+def main():
+    logger = PrintLogger()
+    # 两个变量都设了才走环境变量形态；只设一个按文件形态走，避免半套配置
+    ql_config = os.environ.get('CF2DNS_CONFIG')
+    ql_domains = os.environ.get('CF2DNS_DOMAINS')
+    if ql_config and ql_domains:
+        env_mode = True
+        config = env_json('CF2DNS_CONFIG', logger)
+        domains = env_json('CF2DNS_DOMAINS', logger)
+        provider_data = env_json('CF2DNS_PROVIDER', logger)
+
+        # 脱敏要在引擎跑起来之前挂上，否则第一条日志就漏了
+        secrets = redactions(config, domains)
+        logger = RedactingLogger(logger, secrets)
+    else:
+        # 文件形态：只认 CF2DNS_ 前缀，不碰青龙里其他脚本遗留的 CONFIG/DOMAINS 变量
+        env_mode = False
+        store = Store(BASE_DIR)
+        config = store.read_json(store.path('config.json'))
+        domains = store.read_json(store.path('domains.json'))
+        provider_data = store.read_json(store.path('data_provider.json'))
+
+    # 优选清单没配时用内置清单
+    if provider_data is None:
+        provider_data = json.loads(json.dumps(DEFAULT_PROVIDER))
+
+    if not config:
+        _fail('[cf2dns] 没有可用配置。推荐做法：青龙 → 环境变量，新建 CF2DNS_CONFIG 与 '
+              'CF2DNS_DOMAINS（值为 JSON，字段表见本文件顶部注释）。示例：\n'
+              '{"ipv4":"on","ipv6":"off","dns_server":1,"affect_num":2,"ttl":600,'
+              '"secretid":"你的SecretId","secretkey":"你的SecretKey","key":"o1zrmHAF","data_server":1}')
+    if not domains:
+        _fail('[cf2dns] 没有可解析的域名。请在环境变量 CF2DNS_DOMAINS（或同目录 domains.json）'
+              '里至少添加一个域名。示例：\n'
+              '{"example.com":{"@":["CM","CU","CT"],"www":["CM","CU","CT"]}}')
+    if not provider_data:
+        _fail('[cf2dns] 没有可用的优选接口配置。一般无需设置，内置清单已包含 '
+              'WeTest / HostMonit 等官方优选源；确有自定义需求时设 CF2DNS_PROVIDER。')
+
+    _banner('env' if env_mode else 'file', config, domains)
+
+    # 环境变量形态不延时（cron 本身错峰）；文件形态随机等 10-100 秒错峰
+    Engine(config, domains, provider_data, logger).run(startup_delay=not env_mode)
+
+
+if __name__ == '__main__':
+    main()
