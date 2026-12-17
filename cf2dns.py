@@ -1548,7 +1548,7 @@ def main():
         provider_data = json.loads(json.dumps(DEFAULT_PROVIDER))
 
     if not config:
-        _fail('[cf2dns] 没有可用配置。推荐做法：青龙 → 环境变量，新建 CF2DNS_CONFIG 与 '
+        _fail('[cf2dns] 没有可用配置。推荐做法：仓库 Settings → Secrets and variables → Actions，新建 Secrets CF2DNS_CONFIG 与 '
               'CF2DNS_DOMAINS（值为 JSON，字段表见本文件顶部注释）。示例：\n'
               '{"ipv4":"on","ipv6":"off","dns_server":1,"affect_num":2,"ttl":600,'
               '"secretid":"你的SecretId","secretkey":"你的SecretKey","key":"o1zrmHAF","data_server":1}')
