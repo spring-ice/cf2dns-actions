@@ -21,7 +21,8 @@ jobs:
         run: python cf2dns.py
         env:
           CF2DNS_CONFIG: ${{ secrets.CF2DNS_CONFIG }}
-          CF2DNS_DOMAINS: ${{ secrets.CF2DNS_DOMAINS }}
+          # 域名清单非密钥：优先 Actions Variables，方便增删子域；未设时回退旧 Secret
+          CF2DNS_DOMAINS: ${{ vars.CF2DNS_DOMAINS || secrets.CF2DNS_DOMAINS }}
           # 选填（非密钥，放 Actions Variables）：境内优选 CNAME / 回退源 CNAME
           CF2DNS_CN_CNAME: ${{ vars.CF2DNS_CN_CNAME }}
           CF2DNS_ORIGIN_CNAME: ${{ vars.CF2DNS_ORIGIN_CNAME }}
