@@ -11,9 +11,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python optimize.py
+      - run: python cf2dns.py
         env:
-          DOMAIN: springice.cc
-          SUB_DOMAIN: "@"
-          DNSPOD_SECRET_ID: ${{ secrets.DNSPOD_SECRET_ID }}
-          DNSPOD_SECRET_KEY: ${{ secrets.DNSPOD_SECRET_KEY }}
+          CF2DNS_CONFIG: ${{ secrets.CF2DNS_CONFIG }}
+          CF2DNS_DOMAINS: ${{ secrets.CF2DNS_DOMAINS }}
