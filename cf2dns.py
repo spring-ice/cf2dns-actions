@@ -957,3 +957,401 @@ class QingCloudApi:
             return records_response(records)
         except Exception as e:
             return records_error(e)
+
+    def create_record(self, domain, sub_domain, value, record_type='A', line='默认', ttl=600):
+        try:
+            zone_name = self.get_zone_name(domain)
+            name = self._record_name(zone_name, sub_domain)
+            view_id = VIEW_IDS.get(line)
+            if view_id is None:
+                return err('不支持的线路: {}'.format(line))
+            self._ensure_view(zone_name, view_id)
+
+            existing, error = self._find_record(zone_name, name, view_id, record_type)
+            if error:
+                return err(error)
+
+            if existing is None:
+                result, error = self._request('POST', '/v1/dns/record/', {
+                    'zone_name': zone_name,
+                    'domain_name': name,
+                    'view_id': view_id,
+                    'rd_type': record_type,
+                    'ttl': ttl,
+                    'record': self._pack_values([{'value': value}]),
+                    'mode': MODE_ROUND_ROBIN,
+                    'auto_merge': AUTO_MERGE_OFF,
+                })
+                if error:
+                    return err(error)
+                return ok(result)
+
+            # 已有记录：追加 IP。重复值直接当成功，避免塞两遍
+            dr_id = existing.get('domain_record_id')
+            values = self._values_of(existing)
+            if any(v['value'] == value for v in values):
+                return ok({'status': 'already_exists'})
+            values.append({'value': value})
+            result, error = self._write_values(dr_id, existing, values, record_type, ttl)
+            if error:
+                return err(error)
+            return ok(result)
+        except Exception as e:
+            return err(e)
+
+    def change_record(self, domain, record_id, sub_domain, value, record_type, line, ttl):
+        """把复合 id 指向的那个 IP 换成新值，同记录其它 IP 原样保留。每次都重读整条记录。"""
+        try:
+            dr_id, rv_id = self._split_id(record_id)
+            if dr_id in self._deleted_ids:
+                return self.create_record(domain, sub_domain, value, record_type, line, ttl)
+            if rv_id is None:
+                return self._recreate(domain, dr_id, sub_domain, value, record_type, line, ttl,
+                                      '记录 id 不含 record_value_id')
+
+            record_data, error = self._describe_record(dr_id)
+            if error:
+                return err(error)
+
+            values = self._values_of(record_data)
+            if not values:
+                return self._recreate(domain, dr_id, sub_domain, value, record_type, line, ttl,
+                                      '记录 {} 读回后没有任何值'.format(dr_id))
+
+            # 按 record_value_id 定位；匹配不上退成删旧建新，绝不静默跳过
+            matched = False
+            for item in values:
+                if str(item['id']) == str(rv_id):
+                    item['value'] = value
+                    matched = True
+                    break
+            if not matched:
+                return self._recreate(
+                    domain, dr_id, sub_domain, value, record_type, line, ttl,
+                    'record_value_id {} 已不存在（青云可能在更新后重新分配了 id）'.format(rv_id))
+
+            result, error = self._write_values(dr_id, record_data, values, record_type, ttl)
+            if error:
+                return err(error)
+            return ok(result)
+        except Exception as e:
+            return err(e)
+
+    @staticmethod
+    def _pack_values(values):
+        return [{'weight': 0, 'data': [{'value': v['value']} for v in values]}]
+
+    def _write_values(self, dr_id, record_data, values, record_type, ttl):
+        return self._request('POST', '/v1/dns/record/{}/'.format(dr_id), {
+            'zone_name': record_data.get('zone_name'),
+            'domain_name': record_data.get('domain_name'),
+            'view_id': record_data.get('view_id'),
+            'rd_type': record_type,
+            'ttl': ttl,
+            'record': self._pack_values(values),
+            'mode': MODE_ROUND_ROBIN,
+            'auto_merge': AUTO_MERGE_OFF,
+        })
+
+    def _recreate(self, domain, dr_id, sub_domain, value, record_type, line, ttl, reason):
+        deleted = self.del_record(domain, dr_id)
+        if deleted.get('code') != 0:
+            return deleted
+        return self.create_record(domain, sub_domain, value, record_type, line, ttl)
+
+    def del_record(self, domain, record_id):
+        try:
+            target_id, _ = self._split_id(record_id)
+            if target_id in self._deleted_ids:
+                return ok({'status': 'already_deleted'})
+            result, error = self._request('POST', '/v1/dns/record/{}/'.format(target_id), {
+                'action': 'delete',
+                'target': target_id,
+            })
+            if error:
+                return err(error)
+            self._deleted_ids.add(target_id)
+            return ok({'status': 'deleted'})
+        except Exception as e:
+            return err(e)
+
+    def line_format(self, line):
+        return QC_LINE_MAP.get(line, line)
+
+
+def _strip_dot(name):
+    return str(name).rstrip('.')
+
+
+def _fqdn(name):
+    name = str(name)
+    return name if name.endswith('.') else name + '.'
+
+
+AliApi = AliyunApi
+
+# ===========================================================================
+# 解析商选择
+# ===========================================================================
+
+# dns_server 取值 → (适配器类, 地区配置字段)
+PROVIDERS = {
+    1: (QcloudApiV3, None),
+    2: (AliApi, 'region_ali'),
+    3: (HuaWeiApi, 'region_hw'),
+    4: (QingCloudApi, None),
+}
+
+
+def create_client(config):
+    """按 config['dns_server'] 构造对应的解析商适配器。"""
+    dns_server = config.get('dns_server')
+    if dns_server not in PROVIDERS:
+        raise ValueError('未知的解析商 dns_server={}, 可选值: {}'.format(
+            dns_server, sorted(PROVIDERS)))
+
+    api_class, region_field = PROVIDERS[dns_server]
+    secretid = config.get('secretid')
+    secretkey = config.get('secretkey')
+    if not secretid or not secretkey:
+        raise ValueError('未配置 secretid / secretkey，请先在环境变量 CF2DNS_CONFIG 里填写密钥')
+
+    if region_field is None:
+        return api_class(secretid, secretkey)
+
+    region = config.get(region_field)
+    if not region:
+        return api_class(secretid, secretkey)
+    return api_class(secretid, secretkey, region)
+
+
+# ===========================================================================
+# 引擎核心
+# ===========================================================================
+
+# 线路码 → 中文线路名
+LINES = {"CM": "移动", "CU": "联通", "CT": "电信", "AB": "境外", "DEF": "默认"}
+
+
+def _now():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+class Cf2Dns:
+    def __init__(self, config, domains, provider_data, logger):
+        self.config = config
+        self.domains = domains
+        self.provider_data = provider_data
+        self.logger = logger
+
+    def run(self):
+        try:
+            cloud = create_client(self.config)
+        except Exception as e:
+            self.logger.error("INIT DNS CLIENT ERROR: ----Time: " + _now() + "----MESSAGE: " + str(e))
+            return
+
+        if self.config.get("ipv4") == "on":
+            self._sync(cloud, "v4")
+        if self.config.get("ipv6") == "on":
+            self._sync(cloud, "v6")
+
+    def _get_optimization_ip(self, iptype):
+        try:
+            data_server = self.config.get("data_server")
+            provider = [item for item in self.provider_data if item['id'] == data_server]
+            if not provider:
+                self.logger.error("CHANGE OPTIMIZATION IP ERROR: ----Time: " + _now()
+                                  + "----MESSAGE: 未找到 id=" + str(data_server) + " 的优选接口配置")
+                return None
+
+            headers = {'Content-Type': 'application/json'}
+            data = {"key": self.config.get("key", ""), "type": iptype}
+            # 必须带超时：接口卡住会让计划任务一直挂着
+            status, body = http_json(
+                'POST', provider[0]['get_ip_url'], headers=headers, body=json.dumps(data))
+            if status == 200:
+                return body
+            self.logger.error("CHANGE OPTIMIZATION IP ERROR: ----Time: " + _now()
+                              + "----MESSAGE: REQUEST STATUS CODE IS NOT 200")
+            return None
+        except Exception as e:
+            self.logger.error("CHANGE OPTIMIZATION IP ERROR: ----Time: " + _now()
+                              + "----MESSAGE: " + str(e))
+            return None
+
+    def _sync(self, cloud, iptype):
+        if iptype == 'v6':
+            record_type = "AAAA"
+        else:
+            record_type = "A"
+
+        if len(self.domains) == 0:
+            return
+
+        dns_server = self.config.get("dns_server")
+        try:
+            cfips = self._get_optimization_ip(iptype)
+            # cfips 为 None 时不能再取 cfips["info"]，否则抛 TypeError 被外层吞掉
+            if cfips is None or cfips.get("code") != 200:
+                detail = cfips.get("info") if isinstance(cfips, dict) else "接口无响应或返回格式异常"
+                self.logger.error("GET CLOUDFLARE IP ERROR: ----Time: " + _now()
+                                  + "----MESSAGE: " + str(detail))
+                return
+
+            cf_cmips = cfips["info"]["CM"]
+            cf_cuips = cfips["info"]["CU"]
+            cf_ctips = cfips["info"]["CT"]
+            cf_abips = cfips["info"].get("AB", [])
+            cf_defips = cfips["info"].get("DEF", [])
+
+            for domain, sub_domains in self.domains.items():
+                for sub_domain, lines in sub_domains.items():
+                    if dns_server == 1:
+                        self._clean_cname(cloud, domain, sub_domain)
+                    ret = cloud.get_record(domain, 20, sub_domain, record_type)
+                    if ret["code"] != 0:
+                        self.logger.error("GET DNS RECORD ERROR: ----Time: " + _now()
+                                          + "----DOMAIN: " + domain
+                                          + "----SUBDOMAIN: " + sub_domain
+                                          + "----MESSAGE: " + str(ret.get("message")))
+                        continue
+                    affect_num = self.config.get("affect_num", 2)
+                    if dns_server == 1:
+                        grade = ret.get("data", {}).get("domain", {}).get("grade", "")
+                        if "Free" in grade:
+                            affect_num = min(affect_num, 2)
+                    temp_cf_cmips = cf_cmips[:affect_num]
+                    temp_cf_cuips = cf_cuips[:affect_num]
+                    temp_cf_ctips = cf_ctips[:affect_num]
+                    temp_cf_abips = cf_abips[:affect_num]
+                    temp_cf_defips = cf_defips[:affect_num]
+                    cm_info = []
+                    cu_info = []
+                    ct_info = []
+                    ab_info = []
+                    def_info = []
+                    for record in ret["data"]["records"]:
+                        info = {}
+                        info["recordId"] = record["id"]
+                        info["value"] = record["value"]
+                        if record["line"] == "移动":
+                            cm_info.append(info)
+                        elif record["line"] == "联通":
+                            cu_info.append(info)
+                        elif record["line"] == "电信":
+                            ct_info.append(info)
+                        elif record["line"] == "境外":
+                            ab_info.append(info)
+                        elif record["line"] == "默认":
+                            def_info.append(info)
+
+                    buckets = {
+                        "CM": (cm_info, temp_cf_cmips),
+                        "CU": (cu_info, temp_cf_cuips),
+                        "CT": (ct_info, temp_cf_ctips),
+                        "AB": (ab_info, temp_cf_abips),
+                        "DEF": (def_info, temp_cf_defips),
+                    }
+                    for line in lines:
+                        if line in buckets:
+                            s_info, c_info = buckets[line]
+                            self._change_dns(line, s_info, c_info, domain, sub_domain,
+                                             cloud, iptype, affect_num)
+        except Exception as e:
+            # traceback 走 logger，保证进日志且过脱敏
+            self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----MESSAGE: " + str(e)
+                              + "\n" + traceback.format_exc())
+
+    def _clean_cname(self, cloud, domain, sub_domain):
+        """DNSPod：同名的三网 CNAME 记录会与 A/AAAA 冲突，先清掉。"""
+        ret = cloud.get_record(domain, 20, sub_domain, "CNAME")
+        if ret["code"] != 0:
+            return
+        for record in ret["data"]["records"]:
+            if record["line"] == "移动" or record["line"] == "联通" or record["line"] == "电信":
+                retMsg = cloud.del_record(domain, record["id"])
+                if retMsg["code"] == 0:
+                    self.logger.info("DELETE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                     + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + record["line"])
+                else:
+                    self.logger.error("DELETE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + record["line"]
+                                      + "----MESSAGE: " + retMsg["message"])
+
+    def _change_dns(self, line, s_info, c_info, domain, sub_domain, cloud, iptype, affect_num):
+        try:
+            if iptype == 'v6':
+                recordType = "AAAA"
+            else:
+                recordType = "A"
+            dns_server = self.config.get("dns_server")
+            ttl = self.config.get("ttl", 600)
+            # cfips 是接口返回的 [{ip, ...}]，先拍平成 ip 列表
+            c_info = [item["ip"] if isinstance(item, dict) else item for item in c_info]
+            create_num = affect_num - len(s_info)
+            if create_num < 0:
+                # 记录比需要的多：删掉多余的
+                for info in s_info[affect_num:]:
+                    ret = cloud.del_record(domain, info["recordId"])
+                    if ret["code"] == 0:
+                        self.logger.info("DELETE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                         + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                         + "----RECORDID: " + str(info["recordId"]))
+                    else:
+                        self.logger.error("DELETE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                          + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + info["value"]
+                                          + "----MESSAGE: " + ret["message"])
+                s_info = s_info[:affect_num]
+                create_num = 0
+            if create_num > 0:
+                for i in range(create_num):
+                    if len(c_info) == 0:
+                        break
+                    cf_ip = c_info.pop(random.randint(0, len(c_info) - 1))
+                    if cf_ip in str(s_info):
+                        continue
+                    ret = cloud.create_record(domain, sub_domain, cf_ip, recordType, line, ttl)
+                    if dns_server != 1 or ret["code"] == 0:
+                        self.logger.info("CREATE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                         + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                         + "----VALUE: " + cf_ip)
+                    else:
+                        self.logger.error("CREATE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                          + "----VALUE: " + cf_ip + "----MESSAGE: " + ret["message"])
+            else:
+                for info in s_info:
+                    if create_num == 0 or len(c_info) == 0:
+                        break
+                    cf_ip = c_info.pop(random.randint(0, len(c_info) - 1))
+                    if cf_ip in str(s_info):
+                        create_num += 1
+                        continue
+                    ret = cloud.change_record(domain, info["recordId"], sub_domain, cf_ip, recordType, line, ttl)
+                    if dns_server != 1 or ret["code"] == 0:
+                        self.logger.info("CHANGE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                         + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                         + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + cf_ip)
+                    else:
+                        self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                          + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + cf_ip
+                                          + "----MESSAGE: " + ret["message"])
+                    create_num += 1
+        except Exception as e:
+            self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----MESSAGE: " + str(e))
+
+
+# ===========================================================================
+# 配置文件读写（脚本同目录 / config/ 子目录）
+# ===========================================================================
+
+
+class Store:
+    """按脚本目录定位配置文件并读写 JSON。"""
+
+    def __init__(self, base_dir):
+        self.base_dir = base_dir
+        self.config_dir = os.path.join(base_dir, 'config')
