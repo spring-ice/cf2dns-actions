@@ -1426,69 +1426,87 @@ class Cf2Dns:
                                       + "----MESSAGE: " + retMsg["message"])
 
     def _change_dns(self, line, s_info, c_info, domain, sub_domain, cloud, iptype, affect_num):
+        """把该线路的 A/AAAA 记录对齐到优选池前 affect_num 个 IP。
+
+        已在池里的记录不动；不在池里的改成池里缺的 IP；记录不够则建、
+        多了则删。无变化打 DNS OK，优选池为空打 ERROR，避免静默失效。
+        """
         try:
-            if iptype == 'v6':
-                recordType = "AAAA"
-            else:
-                recordType = "A"
+            recordType = "AAAA" if iptype == 'v6' else "A"
             dns_server = self.config.get("dns_server")
             ttl = self.config.get("ttl", 600)
-            # cfips 是接口返回的 [{ip, ...}]，先拍平成 ip 列表
-            c_info = [item["ip"] if isinstance(item, dict) else item for item in c_info]
-            create_num = affect_num - len(s_info)
-            if create_num < 0:
-                # 记录比需要的多：删掉多余的
-                for info in s_info[affect_num:]:
-                    ret = cloud.del_record(domain, info["recordId"])
-                    if ret["code"] == 0:
-                        self.logger.info("DELETE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
-                                         + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
-                                         + "----RECORDID: " + str(info["recordId"]))
-                    else:
-                        self.logger.error("DELETE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
-                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
-                                          + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + info["value"]
-                                          + "----MESSAGE: " + ret["message"])
-                s_info = s_info[:affect_num]
-                create_num = 0
-            if create_num > 0:
-                for i in range(create_num):
-                    if len(c_info) == 0:
-                        break
-                    cf_ip = c_info.pop(random.randint(0, len(c_info) - 1))
-                    if cf_ip in str(s_info):
-                        continue
-                    ret = cloud.create_record(domain, sub_domain, cf_ip, recordType, LINES.get(line, line), ttl)
-                    if dns_server != 1 or ret["code"] == 0:
-                        self.logger.info("CREATE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
-                                         + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
-                                         + "----VALUE: " + cf_ip)
-                    else:
-                        self.logger.error("CREATE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
-                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
-                                          + "----VALUE: " + cf_ip + "----MESSAGE: " + ret["message"])
-            else:
-                for info in s_info:
-                    if create_num == 0 or len(c_info) == 0:
-                        break
-                    cf_ip = c_info.pop(random.randint(0, len(c_info) - 1))
-                    if cf_ip in str(s_info):
-                        create_num += 1
-                        continue
-                    ret = cloud.change_record(domain, info["recordId"], sub_domain, cf_ip, recordType, LINES.get(line, line), ttl)
-                    if dns_server != 1 or ret["code"] == 0:
-                        self.logger.info("CHANGE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
-                                         + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
-                                         + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + cf_ip)
-                    else:
-                        self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
-                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
-                                          + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + cf_ip
-                                          + "----MESSAGE: " + ret["message"])
-                    create_num += 1
+            line_name = LINES.get(line, line)
+            # cfips 是接口返回的 [{ip, ...}]，先拍平成 ip 列表并去重
+            pool = []
+            for item in c_info:
+                ip = item["ip"] if isinstance(item, dict) else item
+                if ip not in pool:
+                    pool.append(ip)
+            if not pool:
+                self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                  + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                  + "----MESSAGE: 优选接口返回空池，本线路未更新")
+                return
+            desired = pool[:affect_num]
+            existing_values = [info["value"] for info in s_info]
+            to_add = [ip for ip in desired if ip not in existing_values]
+            # 可复用的记录位：值不在 desired 里的记录，优先改这些
+            slots = [info for info in s_info if info["value"] not in desired]
+            actions = 0
+            for info in slots:
+                if not to_add:
+                    break
+                cf_ip = to_add.pop(0)
+                ret = cloud.change_record(domain, info["recordId"], sub_domain, cf_ip,
+                                          recordType, line_name, ttl)
+                if dns_server != 1 or ret["code"] == 0:
+                    actions += 1
+                    self.logger.info("CHANGE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                     + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                     + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + cf_ip)
+                else:
+                    self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                      + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + cf_ip
+                                      + "----MESSAGE: " + str(ret.get("message")))
+            # 记录数不足 affect_num 时新建补齐
+            while len(s_info) < affect_num and to_add:
+                cf_ip = to_add.pop(0)
+                ret = cloud.create_record(domain, sub_domain, cf_ip, recordType, line_name, ttl)
+                if dns_server != 1 or ret["code"] == 0:
+                    actions += 1
+                    s_info.append({"recordId": None, "value": cf_ip})
+                    self.logger.info("CREATE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                     + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                     + "----VALUE: " + cf_ip)
+                else:
+                    self.logger.error("CREATE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                      + "----VALUE: " + cf_ip + "----MESSAGE: " + str(ret.get("message")))
+                    break
+            # 记录比需要的多：删掉多余的（优先删值不在 desired 里的）
+            extras = [info for info in s_info if info["value"] not in desired]
+            extras += [info for info in s_info if info["value"] in desired]
+            for info in extras[:len(s_info) - affect_num] if len(s_info) > affect_num else []:
+                if info["recordId"] is None:
+                    continue
+                ret = cloud.del_record(domain, info["recordId"])
+                if ret["code"] == 0:
+                    actions += 1
+                    self.logger.info("DELETE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                     + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                     + "----RECORDID: " + str(info["recordId"]))
+                else:
+                    self.logger.error("DELETE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                      + "----RECORDID: " + str(info["recordId"]) + "----VALUE: " + info["value"]
+                                      + "----MESSAGE: " + str(ret.get("message")))
+            if actions == 0:
+                self.logger.info("DNS OK: ----Time: " + _now() + "----DOMAIN: " + domain
+                                 + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                 + "----VALUE: " + ",".join(existing_values))
         except Exception as e:
             self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----MESSAGE: " + str(e))
-
 
 # ===========================================================================
 # 配置文件读写（脚本同目录 / config/ 子目录）
