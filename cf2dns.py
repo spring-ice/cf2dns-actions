@@ -1312,7 +1312,7 @@ class Cf2Dns:
                     cf_ip = c_info.pop(random.randint(0, len(c_info) - 1))
                     if cf_ip in str(s_info):
                         continue
-                    ret = cloud.create_record(domain, sub_domain, cf_ip, recordType, line, ttl)
+                    ret = cloud.create_record(domain, sub_domain, cf_ip, recordType, LINES.get(line, line), ttl)
                     if dns_server != 1 or ret["code"] == 0:
                         self.logger.info("CREATE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
@@ -1329,7 +1329,7 @@ class Cf2Dns:
                     if cf_ip in str(s_info):
                         create_num += 1
                         continue
-                    ret = cloud.change_record(domain, info["recordId"], sub_domain, cf_ip, recordType, line, ttl)
+                    ret = cloud.change_record(domain, info["recordId"], sub_domain, cf_ip, recordType, LINES.get(line, line), ttl)
                     if dns_server != 1 or ret["code"] == 0:
                         self.logger.info("CHANGE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
                                          + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
