@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-# cf2dns 青龙面板单文件版（基于官方 gacjie/cf2dns v1.15）
+# cf2dns GitHub Actions 版（基于 gacjie/cf2dns v1.15）
 #
 # 用法：
-#   1. 青龙 → 脚本管理 → 新建 cf2dns_ql.py，本文件内容整份粘贴保存
-#   2. 青龙 → 环境变量 → 新建（值为 JSON 字符串）：
+#   1. 在仓库 Settings → Secrets and variables → Actions 中配置 Secrets（值为 JSON 字符串）：
+#
 #        CF2DNS_CONFIG   解析配置，字段见下
 #        CF2DNS_DOMAINS  域名清单 {"example.com": {"@": ["CM", "CU", "CT"]}}
 #        CF2DNS_PROVIDER 选填，自定义优选接口清单
-#   3. 青龙 → 定时任务：命令 task cf2dns_ql.py，规则 */15 * * * *
+#   2. GitHub Actions 每 15 分钟自动运行（.github/workflows/optimize.yml），也可在 Actions 页面手动 Run workflow。
 #
 # CF2DNS_CONFIG 字段：
 #   dns_server   解析商：1 DNSPod / 2 阿里云 / 3 华为云 / 4 青云
@@ -1454,7 +1454,7 @@ MIN_REDACT_LEN = 4
 
 def _banner(mode, config, domains):
     print('=' * 46)
-    print(' cf2dns v1.15 青龙面板单文件版')
+    print(' cf2dns v1.15 GitHub Actions 版')
     print(' 运行形态：' + ('环境变量（日志已脱敏）' if mode == 'env' else '同目录 config 文件'))
     if isinstance(config, dict):
         print(' 解析商：{}（dns_server={}）'.format(
@@ -1536,7 +1536,7 @@ def main():
         secrets = redactions(config, domains)
         logger = RedactingLogger(logger, secrets)
     else:
-        # 文件形态：只认 CF2DNS_ 前缀，不碰青龙里其他脚本遗留的 CONFIG/DOMAINS 变量
+        # 文件形态：只认 CF2DNS_ 前缀，不碰其他脚本遗留的 CONFIG/DOMAINS 变量
         env_mode = False
         store = Store(BASE_DIR)
         config = store.read_json(store.path('config.json'))
