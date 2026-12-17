@@ -3,15 +3,22 @@ on:
   schedule:
     - cron: "*/15 * * * *"
   workflow_dispatch:
+concurrency:
+  group: preferred-ip
+  cancel-in-progress: false
+permissions:
+  contents: read
 jobs:
   optimize:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python cf2dns.py
+      - name: Run cf2dns
+        run: python cf2dns.py
         env:
           CF2DNS_CONFIG: ${{ secrets.CF2DNS_CONFIG }}
           CF2DNS_DOMAINS: ${{ secrets.CF2DNS_DOMAINS }}
