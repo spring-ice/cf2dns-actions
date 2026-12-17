@@ -1,7 +1,7 @@
 name: Preferred IP
 on:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "*/15 * * * *"
   workflow_dispatch:
 jobs:
   optimize:
