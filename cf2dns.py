@@ -21,8 +21,18 @@
 #   ipv4/ipv6    "on"/"off"，都开会双倍消耗积分
 #   affect_num   每线路记录数，DNSPod 免费版 ≤ 2
 #   ttl          TTL 秒，默认 600
+#   cn_cname     选填，境内优选 CNAME 目标（公共优选域名）。设了之后，每个子域自动
+#                确保一条「境内」CNAME 指向它，作为非三网国内运营商（广电/教育网/
+#                长城宽带等）的兜底加速；三网线路优先级更高，不受影响。
+#   origin_cname 选填，回退源 CNAME 目标。设了之后，每个子域自动确保一条
+#                「搜索引擎」CNAME 指向它（防公共优选 CNAME 劫持蜘蛛）；线路清单里
+#                写了 AB/DEF 时，境外/默认也改为 CNAME 指向它（境外走回退源）。
+#                cn_cname / origin_cname 也可用环境变量 CF2DNS_CN_CNAME /
+#                CF2DNS_ORIGIN_CNAME 覆盖（非密钥，可放 Actions Variables）。
 #
-# 线路码：CM 移动 / CU 联通 / CT 电信 / AB 境外 / DEF 默认
+# 线路码：CM 移动 / CU 联通 / CT 电信 / CN 境内 / SE 搜索引擎 / AB 境外 / DEF 默认
+#   CN 不设 cn_cname 时写 A/AAAA 优选 IP（取三网合并池）；SE 必须配合 origin_cname。
+#   CN/SE 目前支持 DNSPod 与阿里云解析；华为云/青云暂不支持，会跳过并打日志。
 # 不设 CF2DNS_* 时回退脚本同目录 config.json / domains.json（可选 data_provider.json）
 # 配置缺失或不是合法 JSON 时退非 0。全标准库实现，零第三方依赖。
 
@@ -353,6 +363,8 @@ ALI_LINE_MAP = make_line_map({
     '联通': 'unicom',
     '移动': 'mobile',
     '境外': 'oversea',
+    '境内': 'internal',
+    '搜索引擎': 'search',
 })
 
 
@@ -1130,7 +1142,8 @@ def create_client(config):
 # ===========================================================================
 
 # 线路码 → 中文线路名
-LINES = {"CM": "移动", "CU": "联通", "CT": "电信", "AB": "境外", "DEF": "默认"}
+LINES = {"CM": "移动", "CU": "联通", "CT": "电信", "CN": "境内",
+         "SE": "搜索引擎", "AB": "境外", "DEF": "默认"}
 
 
 def _now():
@@ -1151,6 +1164,7 @@ class Cf2Dns:
             self.logger.error("INIT DNS CLIENT ERROR: ----Time: " + _now() + "----MESSAGE: " + str(e))
             return
 
+        self._sync_cname_lines(cloud)
         if self.config.get("ipv4") == "on":
             self._sync(cloud, "v4")
         if self.config.get("ipv6") == "on":
@@ -1202,13 +1216,22 @@ class Cf2Dns:
             cf_cmips = cfips["info"]["CM"]
             cf_cuips = cfips["info"]["CU"]
             cf_ctips = cfips["info"]["CT"]
-            cf_abips = cfips["info"].get("AB", [])
-            cf_defips = cfips["info"].get("DEF", [])
+            # 优选接口通常只返回三网；AB/DEF 没数据时复用电信池
+            cf_abips = cfips["info"].get("AB") or cf_ctips
+            cf_defips = cfips["info"].get("DEF") or cf_ctips
+            # CN（境内）A 模式用三网合并池去重，随机抽取
+            cf_cnips = []
+            seen = set()
+            for item in cf_cmips + cf_cuips + cf_ctips:
+                ip = item["ip"] if isinstance(item, dict) else item
+                if ip not in seen:
+                    seen.add(ip)
+                    cf_cnips.append(item)
 
             for domain, sub_domains in self.domains.items():
                 for sub_domain, lines in sub_domains.items():
-                    if dns_server == 1:
-                        self._clean_cname(cloud, domain, sub_domain)
+                    if dns_server in (1, 2):
+                        self._clean_cname(cloud, domain, sub_domain, lines)
                     ret = cloud.get_record(domain, 20, sub_domain, record_type)
                     if ret["code"] != 0:
                         self.logger.error("GET DNS RECORD ERROR: ----Time: " + _now()
@@ -1226,9 +1249,11 @@ class Cf2Dns:
                     temp_cf_ctips = cf_ctips[:affect_num]
                     temp_cf_abips = cf_abips[:affect_num]
                     temp_cf_defips = cf_defips[:affect_num]
+                    temp_cf_cnips = list(cf_cnips)
                     cm_info = []
                     cu_info = []
                     ct_info = []
+                    cn_info = []
                     ab_info = []
                     def_info = []
                     for record in ret["data"]["records"]:
@@ -1241,6 +1266,8 @@ class Cf2Dns:
                             cu_info.append(info)
                         elif record["line"] == "电信":
                             ct_info.append(info)
+                        elif record["line"] == "境内":
+                            cn_info.append(info)
                         elif record["line"] == "境外":
                             ab_info.append(info)
                         elif record["line"] == "默认":
@@ -1250,10 +1277,15 @@ class Cf2Dns:
                         "CM": (cm_info, temp_cf_cmips),
                         "CU": (cu_info, temp_cf_cuips),
                         "CT": (ct_info, temp_cf_ctips),
+                        "CN": (cn_info, temp_cf_cnips),
                         "AB": (ab_info, temp_cf_abips),
                         "DEF": (def_info, temp_cf_defips),
                     }
+                    cname_lines = self._cname_desired(lines)
                     for line in lines:
+                        # CNAME 模式的线路（境内/搜索引擎/境外/默认回源）不写 A/AAAA
+                        if line in cname_lines or line == "SE":
+                            continue
                         if line in buckets:
                             s_info, c_info = buckets[line]
                             self._change_dns(line, s_info, c_info, domain, sub_domain,
@@ -1263,13 +1295,127 @@ class Cf2Dns:
             self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----MESSAGE: " + str(e)
                               + "\n" + traceback.format_exc())
 
-    def _clean_cname(self, cloud, domain, sub_domain):
-        """DNSPod：同名的三网 CNAME 记录会与 A/AAAA 冲突，先清掉。"""
+    def _cname_desired(self, lines):
+        """该子域应确保的 CNAME 线路：{线路码: 目标}。
+
+        cn_cname 设了 → 境内 CNAME 兜底（每个子域自动，不必写进线路清单）；
+        origin_cname 设了 → 搜索引擎 CNAME 防劫持（同上），且清单里写了
+        AB/DEF 时境外/默认也 CNAME 回源。
+        """
+        desired = {}
+        cn_cname = (self.config.get("cn_cname") or "").strip().rstrip(".")
+        origin_cname = (self.config.get("origin_cname") or "").strip().rstrip(".")
+        if cn_cname:
+            desired["CN"] = cn_cname
+        if origin_cname:
+            desired["SE"] = origin_cname
+            if "AB" in lines:
+                desired["AB"] = origin_cname
+            if "DEF" in lines:
+                desired["DEF"] = origin_cname
+        return desired
+
+    def _sync_cname_lines(self, cloud):
+        """确保境内兜底 / 搜索引擎防劫持 / 境外回源的 CNAME 记录存在且正确。
+
+        幂等：已正确则不动；值不对则改；没有则建。同线路已有 A/AAAA 会与
+        CNAME 冲突，先清掉该线路的 A/AAAA（只动脚本托管的线路）。
+        目前支持 DNSPod 与阿里云；其他解析商跳过并打日志。
+        """
+        dns_server = self.config.get("dns_server")
+        ttl = self.config.get("ttl", 600)
+        for domain, sub_domains in (self.domains or {}).items():
+            for sub_domain, lines in sub_domains.items():
+                desired = self._cname_desired(lines)
+                if "SE" in lines and "SE" not in desired:
+                    self.logger.error("CNAME SKIP: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain
+                                      + "----MESSAGE: SE（搜索引擎）需要配置 origin_cname")
+                if not desired:
+                    continue
+                if dns_server not in (1, 2):
+                    self.logger.error("CNAME SKIP: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain
+                                      + "----MESSAGE: 当前解析商暂不支持境内/搜索引擎线路")
+                    continue
+                for code, target in desired.items():
+                    self._ensure_cname(cloud, domain, sub_domain, code, target, ttl)
+
+    def _ensure_cname(self, cloud, domain, sub_domain, code, target, ttl):
+        line = LINES[code]
+        try:
+            # 清同线路 A/AAAA，避免与 CNAME 冲突
+            for record_type in ("A", "AAAA"):
+                ret = cloud.get_record(domain, 20, sub_domain, record_type)
+                if ret["code"] != 0:
+                    continue
+                for record in ret["data"]["records"]:
+                    if record["line"] == line:
+                        cloud.del_record(domain, record["id"])
+                        self.logger.info("DELETE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                         + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                         + "----RECORDID: " + str(record["id"]))
+            ret = cloud.get_record(domain, 20, sub_domain, "CNAME")
+            if ret["code"] != 0:
+                self.logger.error("GET DNS RECORD ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                  + "----SUBDOMAIN: " + sub_domain
+                                  + "----MESSAGE: " + str(ret.get("message")))
+                return
+            existing = [r for r in ret["data"]["records"] if r["line"] == line]
+            norm = lambda v: str(v).strip().rstrip(".").lower()
+            if existing and norm(existing[0]["value"]) == norm(target):
+                self.logger.info("CNAME OK: ----Time: " + _now() + "----DOMAIN: " + domain
+                                 + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                 + "----VALUE: " + target)
+                extras = existing[1:]
+            elif existing:
+                retMsg = cloud.change_record(domain, existing[0]["id"], sub_domain,
+                                             target, "CNAME", line, ttl)
+                if retMsg["code"] == 0:
+                    self.logger.info("CHANGE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                     + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                     + "----VALUE: " + target)
+                else:
+                    self.logger.error("CHANGE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                      + "----VALUE: " + target
+                                      + "----MESSAGE: " + str(retMsg.get("message")))
+                extras = existing[1:]
+            else:
+                retMsg = cloud.create_record(domain, sub_domain, target, "CNAME", line, ttl)
+                if retMsg["code"] == 0:
+                    self.logger.info("CREATE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
+                                     + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                     + "----VALUE: " + target)
+                else:
+                    self.logger.error("CREATE DNS ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                                      + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                                      + "----VALUE: " + target
+                                      + "----MESSAGE: " + str(retMsg.get("message")))
+                extras = []
+            for record in extras:
+                cloud.del_record(domain, record["id"])
+        except Exception as e:
+            self.logger.error("CNAME ERROR: ----Time: " + _now() + "----DOMAIN: " + domain
+                              + "----SUBDOMAIN: " + sub_domain + "----RECORDLINE: " + line
+                              + "----MESSAGE: " + str(e))
+
+    def _clean_cname(self, cloud, domain, sub_domain, lines=()):
+        """同名 CNAME 会与 A/AAAA 冲突：清掉 A 模式线路上的 CNAME。
+
+        三网恒为 A 模式；CN/AB/DEF 仅在未走 CNAME 模式时清。
+        境内兜底/搜索引擎的 CNAME 不在此列，绝不误删。
+        """
+        cname_lines = self._cname_desired(lines)
+        clean = {"移动", "联通", "电信"}
+        for code in ("CN", "AB", "DEF"):
+            if code in lines and code not in cname_lines:
+                clean.add(LINES[code])
         ret = cloud.get_record(domain, 20, sub_domain, "CNAME")
         if ret["code"] != 0:
             return
         for record in ret["data"]["records"]:
-            if record["line"] == "移动" or record["line"] == "联通" or record["line"] == "电信":
+            if record["line"] in clean:
                 retMsg = cloud.del_record(domain, record["id"])
                 if retMsg["code"] == 0:
                     self.logger.info("DELETE DNS SUCCESS: ----Time: " + _now() + "----DOMAIN: " + domain
@@ -1466,6 +1612,10 @@ def _banner(mode, config, domains):
         print(' 解析栈：ipv4={} ipv6={} 每线路记录数={} TTL={}'.format(
             config.get('ipv4', 'off'), config.get('ipv6', 'off'),
             config.get('affect_num', 2), config.get('ttl', 600)))
+        if config.get('cn_cname'):
+            print(' 境内兜底：CNAME -> ' + str(config['cn_cname']))
+        if config.get('origin_cname'):
+            print(' 搜索引擎防劫持：CNAME -> ' + str(config['origin_cname']))
     if isinstance(domains, dict) and domains:
         total = sum(len(v) for v in domains.values())
         print(' 域名：{} 个主域 / {} 条子域'.format(len(domains), total))
@@ -1559,6 +1709,13 @@ def main():
     if not provider_data:
         _fail('[cf2dns] 没有可用的优选接口配置。一般无需设置，内置清单已包含 '
               'WeTest / HostMonit 等官方优选源；确有自定义需求时设 CF2DNS_PROVIDER。')
+
+    # 非密钥的 CNAME 目标可单独用环境变量覆盖（Actions Variables），不必改 Secrets
+    if isinstance(config, dict):
+        if os.environ.get('CF2DNS_CN_CNAME'):
+            config['cn_cname'] = os.environ['CF2DNS_CN_CNAME']
+        if os.environ.get('CF2DNS_ORIGIN_CNAME'):
+            config['origin_cname'] = os.environ['CF2DNS_ORIGIN_CNAME']
 
     _banner('env' if env_mode else 'file', config, domains)
 

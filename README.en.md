@@ -41,6 +41,10 @@ Overall DNS and preferred-IP settings. Example (replace the placeholders with yo
 | `ipv4` / `ipv6` | Whether to update IPv4 (A records) / IPv6 (AAAA records): `"on"` or `"off"`. Enabling both doubles preferred-IP source credit usage |
 | `affect_num` | Number of records written per line (≤ 2 recommended on the DNSPod free plan) |
 | `ttl` | DNS TTL in seconds, default `600` |
+| `cn_cname` | Optional. Domestic-fallback CNAME target (a public preferred-IP domain, e.g. `xxx.example.net`). When set, every subdomain gets a 境内 (mainland China) CNAME pointing to it, covering non-big-three mainland ISPs (broadcasting / education / Great Wall broadband, etc.); the carrier lines take priority and are unaffected |
+| `origin_cname` | Optional. Fallback-origin CNAME target (e.g. `origin.example.net`). When set, every subdomain gets a 搜索引擎 (search engine) CNAME pointing to it, preventing public preferred CNAMEs from hijacking crawlers; if `AB` / `DEF` are listed, overseas / default also CNAME to it |
+
+`cn_cname` / `origin_cname` are not secrets: instead of putting them in the Secret JSON, you can set repository **Actions Variables** named `CF2DNS_CN_CNAME` / `CF2DNS_ORIGIN_CNAME`; the workflow passes them through and they override the JSON fields.
 
 For Alibaba Cloud / Huawei Cloud, also add a region field to the JSON: `region_ali` for Alibaba Cloud (e.g. `cn-hangzhou`), `region_hw` for Huawei Cloud (e.g. `cn-east-3`).
 
@@ -66,10 +70,14 @@ The domains to update, in the form "apex domain → subdomain → list of line c
 | `CM` | China Mobile (移动) |
 | `CU` | China Unicom (联通) |
 | `CT` | China Telecom (电信) |
+| `CN` | Mainland China fallback (境内) |
+| `SE` | Search engines (搜索引擎) |
 | `AB` | Overseas (境外) |
 | `DEF` | Default (默认) |
 
-The script maps line codes to the Chinese line names DNSPod requires (移动 / 联通 / 电信 / 境外 / 默认) before writing records.
+The script maps line codes to the Chinese line names DNSPod requires (移动 / 联通 / 电信 / 境内 / 搜索引擎 / 境外 / 默认) before writing records.
+
+Full split-line setup (recommended with Cloudflare for SaaS): `CM/CU/CT` get preferred IPs; `cn_cname` makes the 境内 line CNAME to a public preferred domain as fallback for other mainland ISPs; `origin_cname` makes the search-engine line CNAME back to the fallback origin against crawler hijacking, and likewise for overseas / default. Without `cn_cname`, `CN` writes A/AAAA preferred IPs from the merged carrier pool; `SE` requires `origin_cname`. The 境内 / search-engine lines currently support DNSPod and Alibaba Cloud DNS; Huawei Cloud / QingCloud skip them with a log line.
 
 ## How It Runs
 
