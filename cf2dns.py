@@ -604,3 +604,356 @@ class HuaWeiApi:
                 'type': record_type,
                 'name': name,
             })
+            if error:
+                return records_error(error)
+
+            line_recordsets = {}
+            for record in (data or {}).get('recordsets', []):
+                if record.get('name') != name:
+                    continue
+                if record.get('type') != record_type:
+                    continue
+                line = HW_LINE_MAP.get(record.get('line'), record.get('line'))
+                line_recordsets.setdefault(line, []).append(record)
+
+            records = []
+            for line, recordsets in line_recordsets.items():
+                # 多 IP 的 recordset 无法与引擎的逐条模型对齐，删掉重建
+                for record in recordsets:
+                    ips = record.get('records') or []
+                    if len(ips) != 1:
+                        self.del_record(domain, record.get('id'))
+                        continue
+                    records.append({
+                        'id': record.get('id'),
+                        'recordid': record.get('id'),
+                        'line': line,
+                        'value': ips[0],
+                        'type': record.get('type'),
+                        'name': record.get('name'),
+                        'ttl': record.get('ttl'),
+                    })
+            return records_response(records)
+        except Exception as e:
+            return records_error(e)
+
+    def create_record(self, domain, sub_domain, value, record_type='A', line='默认', ttl=600):
+        try:
+            zone_id = self.get_zone_id(domain)
+            if sub_domain == '@':
+                name = domain + "."
+            else:
+                name = sub_domain + '.' + domain + "."
+
+            result, error = self._request(
+                'POST', '/v2.1/zones/{}/recordsets'.format(zone_id), body={
+                    'name': name,
+                    'type': record_type,
+                    'line': HW_LINE_MAP.get(line, line),
+                    'records': [value],
+                    'ttl': ttl,
+                })
+            if error:
+                return err(error)
+            return ok(result)
+        except Exception as e:
+            return err(e)
+
+    def change_record(self, domain, record_id, sub_domain, value,
+                      record_type='A', line='默认', ttl=600):
+        # 先直接改，失败再删后建
+        try:
+            zone_id = self.get_zone_id(domain)
+            result, error = self._request(
+                'PUT', '/v2.1/zones/{}/recordsets/{}'.format(zone_id, record_id), body={
+                    'records': [value],
+                    'ttl': ttl,
+                })
+            if not error:
+                return ok(result)
+        except Exception:
+            pass
+
+        deleted = self.del_record(domain, record_id)
+        if deleted.get('code') != 0:
+            return deleted
+        return self.create_record(domain, sub_domain, value, record_type, line, ttl)
+
+    def get_zone_id(self, domain):
+        if self._zone_id is None:
+            self._zone_id = {}
+            data, error = self._request('GET', '/v2.1/zones', query={
+                'type': 'public',
+                'limit': 500,
+            })
+            if error:
+                raise IOError(error)
+            for zone in (data or {}).get('zones', []):
+                self._zone_id[zone.get('name', '').rstrip('.')] = zone.get('id')
+        key = domain.rstrip('.')
+        if key not in self._zone_id:
+            raise KeyError('未在该账号下找到域名 {}（区域 {}）'.format(domain, self.region))
+        return self._zone_id[key]
+
+    def line_format(self, line):
+        return HW_LINE_MAP.get(line, line)
+
+
+# ===========================================================================
+# 青云解析适配器 —— QC-HMAC-SHA256 签名
+# 模型差异：一条记录装多个 IP，同一 (name, view_id, type) 只有一条 domain_record_id；
+# 引擎按 "<dr_id>:<rv_id>" 复合 id 对齐成一 IP 一记录
+# ===========================================================================
+
+QC_ENDPOINT = 'https://api.routewize.com'
+QC_ALGORITHM = 'QC-HMAC-SHA256'
+
+QC_LINE_MAP = make_line_map({
+    '默认': 'default',
+    '电信': 'cn_tx',
+    '联通': 'cn_lt',
+    '移动': 'cn_yd',
+    '境外': 'hk_tw_mo_overseas',
+})
+
+# view_id 取值来自官方文档示例代码，官方未给正式取值表
+VIEW_IDS = {
+    '默认': 0,
+    '电信': 2,
+    '联通': 3,
+    '移动': 4,
+    '境外': 8,
+}
+# 0 会与 falsy 混淆，取值一律用 in 判断而不是 or 兜底
+VIEW_LINES = {v: k for k, v in VIEW_IDS.items()}
+
+MODE_ROUND_ROBIN = 2
+AUTO_MERGE_OFF = 1
+
+
+def canonical_resource(path, query=None):
+    """CanonicalizedResource：路径 + 按 key 字母序编码的 query，签名与 URL 共用。"""
+    if not query:
+        return path
+    pairs = '&'.join(
+        '{}={}'.format(urllib.parse.quote(str(k), safe='-_.~'),
+                       urllib.parse.quote(str(query[k]), safe='-_.~'))
+        for k in sorted(query)
+    )
+    return '{}?{}'.format(path, pairs)
+
+
+def qc_string_to_sign(method, date, resource):
+    """StringToSign = Verb / Date / CanonicalizedResource"""
+    return '{}\n{}\n{}'.format(method, date, resource)
+
+
+def qingcloud_sign(secret_access_key, string_to_sign):
+    """Signature = base64(hmac_sha256(secret_access_key, string_to_sign))"""
+    digest = hmac.new(
+        secret_access_key.encode('utf-8'),
+        string_to_sign.encode('utf-8'),
+        hashlib.sha256,
+    ).digest()
+    return base64.b64encode(digest).decode('utf-8')
+
+
+def gmt_date(now=None):
+    """RFC1123 GMT 日期串。"""
+    return email.utils.format_datetime(now or datetime.now(timezone.utc), usegmt=True)
+
+
+class QingCloudApi:
+    def __init__(self, ACCESSID, SECRETKEY):
+        self.access_key_id = ACCESSID
+        self.secret_access_key = SECRETKEY
+        self._zones = None
+        self._zone_views = {}
+        self._deleted_ids = set()
+
+    def _authorization(self, method, resource, date):
+        return '{} {}:{}'.format(
+            QC_ALGORITHM, self.access_key_id,
+            qingcloud_sign(self.secret_access_key, qc_string_to_sign(method, date, resource)))
+
+    def _request(self, method, path, params=None):
+        """调一次青云 DNS 接口，返回 (body, 错误信息或 None)。参数同时进 query 与 body。"""
+        params = {k: v for k, v in (params or {}).items() if v is not None}
+        resource = canonical_resource(path, params)
+        date = gmt_date()
+
+        headers = {
+            'Date': date,
+            'Authorization': self._authorization(method, resource, date),
+        }
+        body = None
+        if params:
+            body = json.dumps(params)
+            headers['Content-Type'] = 'application/json'
+
+        status, result = http_json(
+            method, QC_ENDPOINT + resource, headers=headers, body=body)
+
+        # 成功码不统一（200/201/204），一律按 2xx 判断；错误也可能以 2xx + code!=0 回来
+        if 200 <= status < 300:
+            if isinstance(result, dict) and result.get('code') not in (None, 0, '0'):
+                return None, self._error_text(result, status)
+            return result, None
+        if isinstance(result, dict):
+            return None, self._error_text(result, status)
+        return None, 'HTTP {}: {}'.format(status, result)
+
+    @staticmethod
+    def _error_text(result, status):
+        """错误信息：msg 与 message 两种键名都兜。"""
+        message = result.get('message') or result.get('msg') or ''
+        return '{}: {}'.format(result.get('code', status), message)
+
+    def get_zones(self):
+        """拉 zone 列表，返回 {去尾点的域名: 带尾点的 zone_name}。"""
+        data, error = self._request('GET', '/v1/user/zones', {'limit': 100, 'offset': 0})
+        if error:
+            raise IOError('查询 zone 列表失败: {}'.format(error))
+        zones = {}
+        for zone in (data or {}).get('zones', []):
+            name = zone.get('zone_name')
+            if name:
+                zones[name.rstrip('.')] = name
+        return zones
+
+    def get_zone_name(self, domain):
+        if self._zones is None:
+            self._zones = self.get_zones()
+        zone_name = self._zones.get(domain.rstrip('.'))
+        if not zone_name:
+            raise KeyError('未在该账号下找到域名 {}'.format(domain))
+        return zone_name
+
+    def _ensure_view(self, zone_name, view_id):
+        """确保 zone 启用了该解析线路，未启用则补上。"""
+        if zone_name not in self._zone_views:
+            data, error = self._request('GET', '/v1/zone/view/', {'zone_name': zone_name})
+            if error:
+                raise IOError('查询 zone 解析线路失败: {}'.format(error))
+            views = list((data or {}).get('zone_views', []))
+            self._zone_views[zone_name] = views
+        else:
+            views = self._zone_views[zone_name]
+
+        if any(int(v.get('id', -1)) == int(view_id) for v in views):
+            return
+
+        merged = views + [{
+            'id': view_id,
+            'name': QC_LINE_MAP.get(VIEW_LINES.get(view_id, ''), str(view_id)),
+        }]
+        _, error = self._request('POST', '/v1/zone/view/', {
+            'zone_name': zone_name,
+            'zone_views': json.dumps(merged),
+        })
+        if error:
+            raise IOError('启用 zone 解析线路失败: {}'.format(error))
+        self._zone_views[zone_name] = merged
+
+    @staticmethod
+    def _record_name(zone_name, sub_domain):
+        """子域名 → 带尾点的完整 domain_name。@ 表示 zone 本身。"""
+        if sub_domain == '@' or not sub_domain:
+            return _fqdn(zone_name)
+        return _fqdn('{}.{}'.format(sub_domain, _strip_dot(zone_name)))
+
+    @staticmethod
+    def _split_id(record_id):
+        """复合 id "<dr_id>:<rv_id>" → (dr_id, rv_id)。不含 : 时 rv_id 为 None。"""
+        text = str(record_id)
+        if ':' not in text:
+            return text, None
+        dr_id, _, rv_id = text.partition(':')
+        return dr_id, rv_id
+
+    def _describe_record(self, dr_id):
+        """读回单条记录的完整内容。每次 change 必须重读，陈旧数据会冲掉同轮刚写的 IP。"""
+        data, error = self._request('GET', '/v1/dr_id/{}'.format(dr_id))
+        if error:
+            return None, error
+        return (data or {}).get('data') or {}, None
+
+    @staticmethod
+    def _values_of(record_data):
+        """展平记录的值列表 → [{'id': rv_id, 'value': ip, 'weight': w}]"""
+        values = []
+        for group in record_data.get('record', []):
+            weight = group.get('weight', 0)
+            for item in group.get('data', []):
+                values.append({
+                    'id': item.get('record_value_id'),
+                    'value': item.get('value'),
+                    'weight': weight,
+                })
+        return values
+
+    def _record_body(self, zone_name, name, view_id, record_type, ttl, values):
+        return {
+            'zone_name': zone_name,
+            'domain_name': name,
+            'view_id': view_id,
+            'rd_type': record_type,
+            'ttl': ttl,
+            'mode': MODE_ROUND_ROBIN,
+            'auto_merge': AUTO_MERGE_OFF,
+            'record': [{'weight': 0, 'data': [{'value': v} for v in values]}],
+        }
+
+    def _find_record(self, zone_name, name, view_id, record_type):
+        """查 (name, view_id, type) 对应的 domain_record_id，没有则返回 None。"""
+        data, error = self._request('GET', '/v1/dns/host_info/', {
+            'domain_name': name,
+            'zone_name': zone_name,
+        })
+        if error:
+            return None, error
+        for record in (data or {}).get('records', []):
+            if record.get('rd_type') != record_type:
+                continue
+            if int(record.get('view_id', 0)) != int(view_id):
+                continue
+            return record, None
+        return None, None
+
+    def get_record(self, domain, length, sub_domain, record_type):
+        """查记录，把青云嵌套结构展平成引擎期望的「一 record 一 IP」。"""
+        self._deleted_ids = set()
+        try:
+            zone_name = self.get_zone_name(domain)
+            name = self._record_name(zone_name, sub_domain)
+
+            data, error = self._request('GET', '/v1/dns/host_info/', {
+                'domain_name': name,
+                'zone_name': zone_name,
+            })
+            if error:
+                # host 还不存在（错误码 26）是正常空态
+                if str(error).startswith('26:'):
+                    return records_response([])
+                return records_error(error)
+
+            records = []
+            for record in (data or {}).get('records', []):
+                if record.get('rd_type') != record_type:
+                    continue
+                dr_id = record.get('domain_record_id')
+                view_id = int(record.get('view_id', 0))
+                # 未知 view_id 保留原始数字，引擎按线路名匹配时自然不命中
+                line = VIEW_LINES.get(view_id, str(view_id))
+                for value in self._values_of(record):
+                    records.append({
+                        'id': '{}:{}'.format(dr_id, value['id']),
+                        'line': line,
+                        'value': value['value'],
+                        'name': _strip_dot(record.get('domain_name', '')),
+                        'type': record.get('rd_type'),
+                        'ttl': record.get('ttl'),
+                    })
+            return records_response(records)
+        except Exception as e:
+            return records_error(e)
