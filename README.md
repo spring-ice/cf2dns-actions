@@ -81,7 +81,7 @@
 
 ## 运行方式
 
-- 自动：`.github/workflows/optimize.yml` 以 cron `*/15 * * * *` 每 15 分钟执行一次，单次超时 5 分钟，并以 concurrency 锁避免多次运行互相覆盖。
+- 自动：`.github/workflows/optimize.yml` 以 cron `7,22,37,52 * * * *` 每 15 分钟错峰执行一次（避开整点等最挤的分钟，减少 GitHub 定时任务被延迟或丢弃；GitHub 的 schedule 本身不保证准时），单次超时 5 分钟，并以 concurrency 锁避免多次运行互相覆盖。
 - 手动：在仓库 **Actions** 页面左侧选择 **Preferred IP**，点右上角 **Run workflow**，分支选 `main` 后确认执行。
 
 ## 查看日志

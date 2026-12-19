@@ -1,7 +1,8 @@
 name: Preferred IP
 on:
   schedule:
-    - cron: "*/15 * * * *"
+    # 错峰分钟：避开整点等最挤的时刻，减少 GitHub 定时任务被延迟/丢弃
+    - cron: "7,22,37,52 * * * *"
   workflow_dispatch:
 concurrency:
   group: preferred-ip

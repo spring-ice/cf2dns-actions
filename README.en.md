@@ -81,7 +81,7 @@ Full split-line setup (recommended with Cloudflare for SaaS): `CM/CU/CT` get pre
 
 ## How It Runs
 
-- Scheduled: `.github/workflows/optimize.yml` runs every 15 minutes via cron `*/15 * * * *`, with a 5-minute timeout and a concurrency lock so overlapping runs cannot overwrite each other.
+- Scheduled: `.github/workflows/optimize.yml` runs every 15 minutes via cron `7,22,37,52 * * * *` (staggered off the busiest minutes to reduce GitHub schedule delays/drops; GitHub schedule is best-effort, not guaranteed), with a 5-minute timeout and a concurrency lock so overlapping runs cannot overwrite each other.
 - Manual: on the repository **Actions** tab, select **Preferred IP** on the left, click **Run workflow** in the top right, choose the `main` branch, and confirm.
 
 ## Viewing Logs
